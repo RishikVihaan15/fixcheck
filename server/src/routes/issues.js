@@ -7,6 +7,7 @@ import { v2 as cloudinary } from 'cloudinary';
 import Issue, { CATEGORIES } from '../models/Issue.js';
 import Confirmation from '../models/Confirmation.js';
 import FixVote from '../models/FixVote.js';
+import Flag from '../models/Flag.js';
 import { requireUser } from '../middleware/auth.js';
 
 const router = Router();
@@ -17,7 +18,8 @@ const actionLimit = rateLimit({ windowMs: 60 * 60 * 1000, limit: 60 });
 const STATUSES = ['open', 'marked_fixed', 'verified', 'reopened'];
 const DEFAULT_RADIUS_METERS = 1000;
 const MAX_RADIUS_METERS = 10000;
-const VOTE_THRESHOLD = 2;
+const NEARBY_LIMIT = 50;
+const VOTE_THRESHOLD = 3;
 
 // sharp drops EXIF metadata (including GPS) unless told to keep it
 const cleanPhoto = (buffer) =>
@@ -29,6 +31,16 @@ const store = (buffer) =>
       .upload_stream({ folder: 'issues' }, (err, result) => (err ? reject(err) : resolve(result.secure_url)))
       .end(buffer);
   });
+
+const removePhoto = async (photoUrl) => {
+  const match = photoUrl?.match(/\/upload\/(?:v\d+\/)?(.+)\.[^.]+$/);
+  if (!match) return;
+  try {
+    await cloudinary.uploader.destroy(match[1]);
+  } catch (err) {
+    console.error('Failed to delete Cloudinary photo:', err);
+  }
+};
 
 const countVotes = async (issueId, round) => {
   const rows = await FixVote.aggregate([
@@ -91,7 +103,14 @@ router.get('/nearby', async (req, res, next) => {
       radius = Math.min(parsed, MAX_RADIUS_METERS);
     }
 
-    const filter = {};
+    const filter = {
+      location: {
+        $near: {
+          $geometry: { type: 'Point', coordinates: [lng, lat] },
+          $maxDistance: radius,
+        },
+      },
+    };
     if (req.query.category !== undefined) {
       if (!CATEGORIES.includes(req.query.category)) {
         return res.status(400).json({ error: 'Invalid category' });
@@ -105,33 +124,18 @@ router.get('/nearby', async (req, res, next) => {
       filter.status = req.query.status;
     }
 
-    const issues = await Issue.aggregate([
-      {
-        $geoNear: {
-          near: { type: 'Point', coordinates: [lng, lat] },
-          distanceField: 'distanceMeters',
-          maxDistance: radius,
-          spherical: true,
-          ...(Object.keys(filter).length ? { query: filter } : {}),
-        },
-      },
-      { $limit: 50 },
-      {
-        $lookup: {
-          from: Confirmation.collection.name,
-          localField: '_id',
-          foreignField: 'issue',
-          as: '_confirmations',
-        },
-      },
-      {
-        $addFields: {
-          confirmationsCount: { $size: '$_confirmations' },
-          distanceMeters: { $round: ['$distanceMeters', 1] },
-        },
-      },
-      { $project: { reporter: 0, _confirmations: 0 } },
-    ]);
+    const issues = await Issue.find(filter).select('-reporter').limit(NEARBY_LIMIT).lean();
+
+    if (issues.length) {
+      const counts = await Confirmation.aggregate([
+        { $match: { issue: { $in: issues.map((i) => i._id) } } },
+        { $group: { _id: '$issue', count: { $sum: 1 } } },
+      ]);
+      const countMap = new Map(counts.map((c) => [c._id.toString(), c.count]));
+      for (const issue of issues) {
+        issue.confirmationsCount = countMap.get(issue._id.toString()) ?? 0;
+      }
+    }
 
     res.json(issues);
   } catch (err) {
@@ -144,11 +148,12 @@ router.get('/:id', async (req, res, next) => {
     if (!mongoose.isValidObjectId(req.params.id)) return res.status(404).json({ error: 'Not found' });
     const issue = await Issue.findById(req.params.id).select('-reporter').lean();
     if (!issue) return res.status(404).json({ error: 'Not found' });
-    const [confirmationsCount, votes] = await Promise.all([
+    const [confirmationsCount, flagsCount, votes] = await Promise.all([
       Confirmation.countDocuments({ issue: issue._id }),
+      Flag.countDocuments({ issue: issue._id }),
       countVotes(issue._id, issue.round),
     ]);
-    res.json({ ...issue, confirmationsCount, votes });
+    res.json({ ...issue, confirmationsCount, flagsCount, votes });
   } catch (err) {
     next(err);
   }
@@ -264,6 +269,56 @@ router.post('/:id/vote', actionLimit, requireUser, async (req, res, next) => {
       votes,
       threshold: VOTE_THRESHOLD,
     });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/:id/flag', actionLimit, requireUser, async (req, res, next) => {
+  try {
+    if (!mongoose.isValidObjectId(req.params.id)) return res.status(404).json({ error: 'Not found' });
+    const { reason } = req.body ?? {};
+    if (reason !== undefined && typeof reason !== 'string') {
+      return res.status(400).json({ error: 'reason must be a string' });
+    }
+    const issue = await Issue.exists({ _id: req.params.id });
+    if (!issue) return res.status(404).json({ error: 'Not found' });
+
+    try {
+      await Flag.create({ issue: issue._id, user: req.user._id, reason });
+    } catch (err) {
+      if (err.code === 11000) return res.status(409).json({ error: 'Already flagged' });
+      throw err;
+    }
+
+    const flagsCount = await Flag.countDocuments({ issue: issue._id });
+    res.status(201).json({ issueId: issue._id, flagged: true, flagsCount });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.delete('/:id', actionLimit, requireUser, async (req, res, next) => {
+  try {
+    if (!mongoose.isValidObjectId(req.params.id)) return res.status(404).json({ error: 'Not found' });
+    const issue = await Issue.findById(req.params.id).select('_id reporter photoUrl').lean();
+    if (!issue) return res.status(404).json({ error: 'Not found' });
+
+    const isReporter = issue.reporter.equals(req.user._id);
+    const isAdmin = req.user.role === 'admin';
+    if (!isReporter && !isAdmin) {
+      return res.status(403).json({ error: 'Only the reporter or an admin can delete this issue' });
+    }
+
+    await Promise.all([
+      Confirmation.deleteMany({ issue: issue._id }),
+      FixVote.deleteMany({ issue: issue._id }),
+      Flag.deleteMany({ issue: issue._id }),
+      Issue.deleteOne({ _id: issue._id }),
+    ]);
+    await removePhoto(issue.photoUrl);
+
+    res.json({ deleted: true, issueId: issue._id });
   } catch (err) {
     next(err);
   }
