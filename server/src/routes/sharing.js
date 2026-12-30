@@ -5,6 +5,16 @@ import Issue from '../models/Issue.js';
 const router = Router();
 const CLIENT_ORIGIN = process.env.CLIENT_ORIGIN || 'http://localhost:5173';
 
+// Escape characters that are meaningful in HTML attribute values and text nodes.
+function escHtml(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#x27;');
+}
+
 router.get('/:id', async (req, res) => {
   try {
     if (!mongoose.isValidObjectId(req.params.id)) {
@@ -17,10 +27,10 @@ router.get('/:id', async (req, res) => {
       return res.redirect(CLIENT_ORIGIN);
     }
 
-    const issueUrl = `${CLIENT_ORIGIN}/issues/${req.params.id}`;
-    const title = `${issue.category.charAt(0).toUpperCase() + issue.category.slice(1)} Issue - FixCheck`;
-    const description = issue.description || `Civic issue reported: ${issue.category}`;
-    const imageUrl = issue.photoUrl;
+    const issueUrl = escHtml(`${CLIENT_ORIGIN}/issues/${req.params.id}`);
+    const title = escHtml(`${issue.category.charAt(0).toUpperCase() + issue.category.slice(1)} Issue - FixCheck`);
+    const description = escHtml(issue.description || `Civic issue reported: ${issue.category}`);
+    const imageUrl = escHtml(issue.photoUrl);
 
     // Return HTML with Open Graph meta tags
     res.send(`
