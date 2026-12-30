@@ -8,7 +8,7 @@ import Issue, { CATEGORIES } from '../models/Issue.js';
 import Confirmation from '../models/Confirmation.js';
 import FixVote from '../models/FixVote.js';
 import Flag from '../models/Flag.js';
-import { requireUser } from '../middleware/auth.js';
+import { requireUser, optionalUser } from '../middleware/auth.js';
 
 const router = Router();
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 5 * 1024 * 1024, files: 1 } });
@@ -143,17 +143,23 @@ router.get('/nearby', async (req, res, next) => {
   }
 });
 
-router.get('/:id', async (req, res, next) => {
+router.get('/:id', optionalUser, async (req, res, next) => {
   try {
     if (!mongoose.isValidObjectId(req.params.id)) return res.status(404).json({ error: 'Not found' });
-    const issue = await Issue.findById(req.params.id).select('-reporter').lean();
+    const issue = await Issue.findById(req.params.id).lean();
     if (!issue) return res.status(404).json({ error: 'Not found' });
     const [confirmationsCount, flagsCount, votes] = await Promise.all([
       Confirmation.countDocuments({ issue: issue._id }),
       Flag.countDocuments({ issue: issue._id }),
       countVotes(issue._id, issue.round),
     ]);
-    res.json({ ...issue, confirmationsCount, flagsCount, votes });
+    const { reporter, ...publicIssue } = issue;
+    let canDelete = false;
+    if (req.user) {
+      if (reporter && reporter.equals(req.user._id)) canDelete = true;
+      if (req.user.role === 'admin') canDelete = true;
+    }
+    res.json({ ...publicIssue, confirmationsCount, flagsCount, votes, canDelete });
   } catch (err) {
     next(err);
   }

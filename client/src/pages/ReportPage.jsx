@@ -1,40 +1,31 @@
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef, useCallback } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { MapContainer, TileLayer, Marker, useMapEvents } from 'react-leaflet';
 import L from 'leaflet';
 import { useAuth } from '../context/AuthContext';
 import { createIssue } from '../lib/api';
 import { resizePhoto } from '../lib/photo';
+import Button from '../components/Button';
 
-// Fix for default marker icons
 import markerIcon from 'leaflet/dist/images/marker-icon.png';
 import markerIcon2x from 'leaflet/dist/images/marker-icon-2x.png';
 import markerShadow from 'leaflet/dist/images/marker-shadow.png';
 
 delete L.Icon.Default.prototype._getIconUrl;
-L.Icon.Default.mergeOptions({
-  iconRetinaUrl: markerIcon2x,
-  iconUrl: markerIcon,
-  shadowUrl: markerShadow,
-});
+L.Icon.Default.mergeOptions({ iconRetinaUrl: markerIcon2x, iconUrl: markerIcon, shadowUrl: markerShadow });
 
 const DEFAULT_CENTER = [12.9716, 77.5946];
 
 function LocationMarker({ position, setPosition }) {
-  useMapEvents({
-    click(e) {
-      setPosition([e.latlng.lat, e.latlng.lng]);
-    },
-  });
-
+  useMapEvents({ click(e) { setPosition([e.latlng.lat, e.latlng.lng]); } });
   return position ? <Marker position={position} /> : null;
 }
 
 export default function ReportPage() {
   const { user, idToken, signIn } = useAuth();
   const navigate = useNavigate();
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState(null);
+  const [submitting, setSubmitting] = useState(false);
+  const [submitError, setSubmitError] = useState(null);
   const [success, setSuccess] = useState(false);
 
   const [category, setCategory] = useState('garbage');
@@ -42,98 +33,94 @@ export default function ReportPage() {
   const [complaintNumber, setComplaintNumber] = useState('');
   const [photo, setPhoto] = useState(null);
   const [photoPreview, setPhotoPreview] = useState(null);
+  const [photoError, setPhotoError] = useState(null);
   const [position, setPosition] = useState(null);
   const [locationLoading, setLocationLoading] = useState(true);
+  const [locationFallback, setLocationFallback] = useState(false);
 
+  const [dragging, setDragging] = useState(false);
   const fileInputRef = useRef(null);
+  const dropZoneRef = useRef(null);
 
-  useEffect(() => {
-    // Get user's current location
-    if (navigator.geolocation) {
-      navigator.geolocation.getCurrentPosition(
-        (pos) => {
-          setPosition([pos.coords.latitude, pos.coords.longitude]);
-          setLocationLoading(false);
-        },
-        (err) => {
-          console.error('Location error:', err);
-          setPosition(DEFAULT_CENTER);
-          setLocationLoading(false);
-        }
-      );
-    } else {
-      setPosition(DEFAULT_CENTER);
-      setLocationLoading(false);
-    }
+  const applyPhoto = useCallback((file) => {
+    if (!file) return;
+    setPhoto(file);
+    setPhotoPreview(URL.createObjectURL(file));
+    setPhotoError(null);
   }, []);
 
-  const handlePhotoChange = (e) => {
-    const file = e.target.files?.[0];
-    if (file) {
-      setPhoto(file);
-      setPhotoPreview(URL.createObjectURL(file));
+  useEffect(() => {
+    if (!navigator.geolocation) {
+      setPosition(DEFAULT_CENTER);
+      setLocationFallback(true);
+      setLocationLoading(false);
+      return;
     }
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        setPosition([pos.coords.latitude, pos.coords.longitude]);
+        setLocationLoading(false);
+      },
+      () => {
+        setPosition(DEFAULT_CENTER);
+        setLocationFallback(true);
+        setLocationLoading(false);
+      }
+    );
+  }, []);
+
+  const handleUseMyLocation = () => {
+    setLocationLoading(true);
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        setPosition([pos.coords.latitude, pos.coords.longitude]);
+        setLocationFallback(false);
+        setLocationLoading(false);
+      },
+      () => setLocationLoading(false)
+    );
+  };
+
+  const handleDrop = (e) => {
+    e.preventDefault();
+    setDragging(false);
+    const file = e.dataTransfer.files?.[0];
+    if (file && file.type.startsWith('image/')) applyPhoto(file);
   };
 
   const handleSubmit = async (e) => {
     e.preventDefault();
+    if (!user) { signIn(); return; }
+    if (!photo) { setPhotoError('A photo is required before submitting.'); return; }
+    if (!position) { setSubmitError('Location is required'); return; }
 
-    if (!user) {
-      signIn();
-      return;
-    }
-
-    if (!photo) {
-      setError('Photo is required');
-      return;
-    }
-
-    if (!position) {
-      setError('Location is required');
-      return;
-    }
-
-    setLoading(true);
-    setError(null);
-
+    setSubmitting(true);
+    setSubmitError(null);
     try {
-      // Resize photo
-      const resizedPhoto = await resizePhoto(photo);
-
-      // Create FormData
+      const resized = await resizePhoto(photo);
       const formData = new FormData();
       formData.append('category', category);
       formData.append('lat', position[0]);
       formData.append('lng', position[1]);
-      formData.append('photo', resizedPhoto, 'photo.jpg');
+      formData.append('photo', resized, 'photo.jpg');
       if (description.trim()) formData.append('description', description.trim());
       if (complaintNumber.trim()) formData.append('complaintNumber', complaintNumber.trim());
-
       const result = await createIssue(formData, idToken);
       setSuccess(true);
-
-      // Navigate to the created issue after a brief delay
-      setTimeout(() => {
-        navigate(`/issues/${result._id}`);
-      }, 1500);
+      setTimeout(() => navigate(`/issues/${result._id}`), 1500);
     } catch (err) {
-      setError(err.message || 'Failed to create issue');
-      setLoading(false);
+      setSubmitError(err.message || 'Failed to create issue');
+      setSubmitting(false);
     }
   };
 
   if (!user) {
     return (
       <div className="container mx-auto px-4 py-8">
-        <div className="max-w-md mx-auto bg-white p-8 rounded-lg shadow text-center">
-          <h2 className="text-2xl font-bold mb-4">Sign In Required</h2>
-          <p className="text-gray-600 mb-6">Please sign in to report an issue.</p>
-          <button
-            onClick={signIn}
-            className="bg-blue-600 text-white px-6 py-2 rounded hover:bg-blue-700"
-          >
-            Sign In
-          </button>
+        <div className="max-w-md mx-auto bg-white p-8 rounded-card shadow-card text-center">
+          <h2 className="text-page mb-4">Sign in required</h2>
+          <p className="text-body text-gray-600 mb-6">Please sign in to report an issue.</p>
+          <Button onClick={signIn}>Sign In</Button>
         </div>
       </div>
     );
@@ -142,31 +129,31 @@ export default function ReportPage() {
   if (success) {
     return (
       <div className="container mx-auto px-4 py-8">
-        <div className="max-w-md mx-auto bg-green-100 text-green-800 p-8 rounded-lg text-center">
-          <h2 className="text-2xl font-bold mb-2">✓ Issue Reported</h2>
-          <p>Redirecting to issue page...</p>
+        <div className="max-w-md mx-auto bg-green-50 border border-green-300 text-green-800 p-8 rounded-card text-center">
+          <h2 className="text-page mb-2">✓ Issue reported</h2>
+          <p className="text-body">Redirecting…</p>
         </div>
       </div>
     );
   }
 
   return (
-    <div className="container mx-auto px-4 py-6">
+    <div className="container mx-auto px-4 py-6 pb-28">
       <div className="max-w-2xl mx-auto">
-        <h1 className="text-3xl font-bold mb-6">Report an Issue</h1>
+        <h1 className="text-page mb-6">Report an Issue</h1>
 
-        {error && (
-          <div className="bg-red-100 text-red-600 p-3 rounded mb-4">{error}</div>
+        {submitError && (
+          <div className="bg-red-50 border border-red-300 text-red-800 text-label p-3 rounded-btn mb-4">{submitError}</div>
         )}
 
-        <form onSubmit={handleSubmit} className="bg-white rounded-lg shadow-lg p-6">
+        <form onSubmit={handleSubmit} className="bg-white rounded-card shadow-card p-6 space-y-5">
           {/* Category */}
-          <div className="mb-4">
-            <label className="block text-sm font-medium mb-2">Category *</label>
+          <div>
+            <label className="block text-label font-medium mb-1">Category *</label>
             <select
               value={category}
               onChange={(e) => setCategory(e.target.value)}
-              className="w-full px-3 py-2 border rounded focus:outline-none focus:ring-2 focus:ring-blue-500"
+              className="w-full px-3 py-2 border rounded-btn focus:outline-none focus:ring-2 focus:ring-brand-600"
               required
             >
               <option value="garbage">Garbage</option>
@@ -174,66 +161,95 @@ export default function ReportPage() {
             </select>
           </div>
 
-          {/* Description */}
-          <div className="mb-4">
-            <label className="block text-sm font-medium mb-2">Description</label>
-            <textarea
-              value={description}
-              onChange={(e) => setDescription(e.target.value)}
-              className="w-full px-3 py-2 border rounded focus:outline-none focus:ring-2 focus:ring-blue-500"
-              rows="3"
-              maxLength="500"
-              placeholder="Optional details about the issue..."
-            />
-          </div>
-
-          {/* Complaint Number */}
-          <div className="mb-4">
-            <label className="block text-sm font-medium mb-2">Official Complaint Number</label>
-            <input
-              type="text"
-              value={complaintNumber}
-              onChange={(e) => setComplaintNumber(e.target.value)}
-              className="w-full px-3 py-2 border rounded focus:outline-none focus:ring-2 focus:ring-blue-500"
-              maxLength="50"
-              placeholder="Optional reference number..."
-            />
-          </div>
-
-          {/* Photo */}
-          <div className="mb-4">
-            <label className="block text-sm font-medium mb-2">Photo *</label>
+          {/* Photo drop zone */}
+          <div>
+            <label className="block text-label font-medium mb-1">Photo *</label>
+            <div
+              ref={dropZoneRef}
+              onDragOver={(e) => { e.preventDefault(); setDragging(true); }}
+              onDragLeave={() => setDragging(false)}
+              onDrop={handleDrop}
+              onClick={() => fileInputRef.current?.click()}
+              className={`relative flex flex-col items-center justify-center border-2 border-dashed rounded-card cursor-pointer transition-colors min-h-48
+                ${dragging ? 'border-brand-600 bg-blue-50' : 'border-gray-300 bg-gray-50 hover:bg-gray-100'}
+                ${photoError ? 'border-red-400' : ''}`}
+            >
+              {photoPreview ? (
+                <div className="relative w-full">
+                  <img src={photoPreview} alt="Preview" className="w-full max-h-72 object-cover rounded-card" />
+                  <button
+                    type="button"
+                    onClick={(e) => { e.stopPropagation(); setPhoto(null); setPhotoPreview(null); }}
+                    className="absolute top-2 right-2 bg-black/60 text-white rounded-full w-7 h-7 flex items-center justify-center text-label hover:bg-black/80"
+                    aria-label="Remove photo"
+                  >
+                    ✕
+                  </button>
+                </div>
+              ) : (
+                <div className="p-8 text-center">
+                  <div className="text-4xl mb-2">📷</div>
+                  <p className="text-body text-gray-600 mb-1">Drag a photo here or click to choose</p>
+                  <p className="text-label text-gray-400">You can also use your camera on mobile</p>
+                </div>
+              )}
+            </div>
             <input
               ref={fileInputRef}
               type="file"
               accept="image/*"
-              onChange={handlePhotoChange}
+              capture="environment"
+              onChange={(e) => applyPhoto(e.target.files?.[0])}
               className="hidden"
-              required
             />
-            <button
-              type="button"
-              onClick={() => fileInputRef.current?.click()}
-              className="bg-gray-200 hover:bg-gray-300 px-4 py-2 rounded"
-            >
-              Choose Photo
-            </button>
-            {photoPreview && (
-              <div className="mt-3">
-                <img src={photoPreview} alt="Preview" className="max-h-64 rounded" />
-              </div>
+            {photoError && (
+              <p className="text-label text-red-600 mt-1" role="alert">{photoError}</p>
             )}
           </div>
 
+          {/* Description */}
+          <div>
+            <label className="block text-label font-medium mb-1">Description</label>
+            <textarea
+              value={description}
+              onChange={(e) => setDescription(e.target.value)}
+              className="w-full px-3 py-2 border rounded-btn focus:outline-none focus:ring-2 focus:ring-brand-600"
+              rows="3"
+              maxLength="500"
+              placeholder="Optional details…"
+            />
+          </div>
+
+          {/* Complaint Number */}
+          <div>
+            <label className="block text-label font-medium mb-1">Official Complaint Number</label>
+            <input
+              type="text"
+              value={complaintNumber}
+              onChange={(e) => setComplaintNumber(e.target.value)}
+              className="w-full px-3 py-2 border rounded-btn focus:outline-none focus:ring-2 focus:ring-brand-600"
+              maxLength="50"
+              placeholder="Optional reference number…"
+            />
+          </div>
+
           {/* Location */}
-          <div className="mb-6">
-            <label className="block text-sm font-medium mb-2">
-              Location * (Click on map to adjust)
-            </label>
-            <div className="h-64 rounded overflow-hidden border">
+          <div>
+            <label className="block text-label font-medium mb-1">Location * <span className="font-normal text-gray-500">(drag the pin or click the map to adjust)</span></label>
+
+            {locationFallback && (
+              <div className="mb-2 flex items-center gap-3 bg-yellow-50 border border-yellow-300 text-yellow-800 text-label px-3 py-2 rounded-btn" role="alert">
+                <span>📍 GPS unavailable — pin placed at central Bengaluru.</span>
+                <button type="button" onClick={handleUseMyLocation} className="ml-auto shrink-0 underline font-medium hover:no-underline">
+                  Use my location
+                </button>
+              </div>
+            )}
+
+            <div className="h-64 rounded-card overflow-hidden border">
               {locationLoading ? (
-                <div className="flex items-center justify-center h-full bg-gray-100">
-                  Getting your location...
+                <div className="flex items-center justify-center h-full bg-gray-100 text-label text-gray-500">
+                  Getting your location…
                 </div>
               ) : (
                 position && (
@@ -248,20 +264,13 @@ export default function ReportPage() {
               )}
             </div>
             {position && (
-              <p className="text-xs text-gray-500 mt-1">
-                {position[0].toFixed(6)}, {position[1].toFixed(6)}
-              </p>
+              <p className="text-label text-gray-400 mt-1">{position[0].toFixed(6)}, {position[1].toFixed(6)}</p>
             )}
           </div>
 
-          {/* Submit */}
-          <button
-            type="submit"
-            disabled={loading}
-            className="w-full bg-blue-600 text-white py-3 rounded font-medium hover:bg-blue-700 disabled:bg-gray-400 disabled:cursor-not-allowed"
-          >
-            {loading ? 'Submitting...' : 'Submit Issue'}
-          </button>
+          <Button type="submit" disabled={submitting} className="w-full justify-center py-3">
+            {submitting ? 'Submitting…' : 'Submit Issue'}
+          </Button>
         </form>
       </div>
     </div>
