@@ -1,9 +1,11 @@
+import { useState, useCallback } from 'react';
 import { Routes, Route, Link, useLocation } from 'react-router-dom';
 import { AuthProvider } from './context/AuthContext';
 import Navbar from './components/Navbar';
 import HomePage from './pages/HomePage';
 import ReportPage from './pages/ReportPage';
 import IssuePage from './pages/IssuePage';
+import SplashScreen from './components/SplashScreen';
 
 function BottomBar() {
   const loc = useLocation();
@@ -29,8 +31,12 @@ function BottomBar() {
 }
 
 function App() {
+  const [showSplash, setShowSplash] = useState(true);
+  const handleSplashDone = useCallback(() => setShowSplash(false), []);
+
   return (
     <AuthProvider>
+      {showSplash && <SplashScreen onDone={handleSplashDone} />}
       <div className="min-h-screen bg-gray-50">
         <Navbar />
         <Routes>

@@ -1,4 +1,5 @@
 import { createContext, useContext, useState, useEffect } from 'react';
+import SignInModal from '../components/SignInModal';
 
 const AuthContext = createContext(null);
 
@@ -8,50 +9,48 @@ const DEV_MODE = import.meta.env.DEV && !GOOGLE_CLIENT_ID;
 export function AuthProvider({ children }) {
   const [user, setUser] = useState(null);
   const [idToken, setIdToken] = useState(null);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(false);
+  const [modalOpen, setModalOpen] = useState(false);
 
   useEffect(() => {
-    // In dev mode without Google OAuth, auto-login
-    if (DEV_MODE) {
-      setUser({ name: 'Dev User' });
-      setIdToken('dev-token');
-      setLoading(false);
-      return;
-    }
-
-    // Initialize Google Identity Services
-    if (GOOGLE_CLIENT_ID && window.google) {
+    if (!DEV_MODE && GOOGLE_CLIENT_ID && window.google) {
       window.google.accounts.id.initialize({
         client_id: GOOGLE_CLIENT_ID,
         callback: handleCredentialResponse,
       });
-      setLoading(false);
-    } else {
-      setLoading(false);
     }
   }, []);
 
   const handleCredentialResponse = (response) => {
     const credential = response.credential;
     setIdToken(credential);
-
-    // Decode JWT to get user info (without verifying - server will verify)
     try {
       const payload = JSON.parse(atob(credential.split('.')[1]));
       setUser({ name: payload.name, email: payload.email, picture: payload.picture });
     } catch (err) {
       console.error('Failed to decode token', err);
     }
+    setModalOpen(false);
   };
 
-  const signIn = () => {
+  // Always show the email modal first
+  const signIn = () => setModalOpen(true);
+
+  // Called when user submits email in the modal
+  const handleEmailSubmit = (email) => {
+    setModalOpen(false);
     if (DEV_MODE) {
-      setUser({ name: 'Dev User' });
+      // Dev: use the entered email as identity, no Google needed
+      setUser({ name: email, email });
       setIdToken('dev-token');
       return;
     }
-
     if (window.google) {
+      window.google.accounts.id.initialize({
+        client_id: GOOGLE_CLIENT_ID,
+        callback: handleCredentialResponse,
+        login_hint: email,
+      });
       window.google.accounts.id.prompt();
     }
   };
@@ -67,6 +66,12 @@ export function AuthProvider({ children }) {
   return (
     <AuthContext.Provider value={{ user, idToken, loading, signIn, signOut, devMode: DEV_MODE }}>
       {children}
+      {modalOpen && (
+        <SignInModal
+          onSubmit={handleEmailSubmit}
+          onClose={() => setModalOpen(false)}
+        />
+      )}
     </AuthContext.Provider>
   );
 }
